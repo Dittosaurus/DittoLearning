@@ -1,2 +1,46 @@
+import type { ApiResult, CloudTableRows } from './database.types';
 import { supabase } from './supabase';
-export async function fetchCloudData(){if(!supabase)throw new Error('Supabase belum dikonfigurasi');const{data:{user}}=await supabase.auth.getUser();if(!user)throw new Error('Login diperlukan');const[courses,materials,submaterials,assignments,notes,sessions,goals,schedules]=await Promise.all([supabase.from('courses').select('*').eq('user_id',user.id),supabase.from('materials').select('*').eq('user_id',user.id),supabase.from('submaterials').select('*').eq('user_id',user.id),supabase.from('assignments').select('*').eq('user_id',user.id),supabase.from('notes').select('*').eq('user_id',user.id),supabase.from('study_sessions').select('*').eq('user_id',user.id),supabase.from('study_goals').select('*').eq('user_id',user.id),supabase.from('study_schedules').select('*').eq('user_id',user.id)]);for(const result of[courses,materials,submaterials,assignments,notes,sessions,goals,schedules])if(result.error)throw result.error;return{courses:courses.data||[],materials:materials.data||[],submaterials:submaterials.data||[],assignments:assignments.data||[],notes:notes.data||[],sessions:sessions.data||[],goals:goals.data||[],schedules:schedules.data||[]}}
+
+export interface CloudData {
+  courses:CloudTableRows['courses'][];
+  materials:CloudTableRows['materials'][];
+  submaterials:CloudTableRows['submaterials'][];
+  assignments:CloudTableRows['assignments'][];
+  notes:CloudTableRows['notes'][];
+  sessions:CloudTableRows['study_sessions'][];
+  goals:CloudTableRows['study_goals'][];
+  schedules:CloudTableRows['study_schedules'][];
+}
+
+function unwrap<T>(result:ApiResult<T>):T{
+  if(result.error)throw result.error;
+  return result.data;
+}
+
+export async function fetchCloudData():Promise<CloudData>{
+  if(!supabase)throw new Error('Supabase belum dikonfigurasi');
+  const{data:{user}}=await supabase.auth.getUser();
+  if(!user)throw new Error('Login diperlukan');
+
+  const[coursesResult,materialsResult,submaterialsResult,assignmentsResult,notesResult,sessionsResult,goalsResult,schedulesResult]=await Promise.all([
+    supabase.from('courses').select('*').eq('user_id',user.id).execute(),
+    supabase.from('materials').select('*').eq('user_id',user.id).execute(),
+    supabase.from('submaterials').select('*').eq('user_id',user.id).execute(),
+    supabase.from('assignments').select('*').eq('user_id',user.id).execute(),
+    supabase.from('notes').select('*').eq('user_id',user.id).execute(),
+    supabase.from('study_sessions').select('*').eq('user_id',user.id).execute(),
+    supabase.from('study_goals').select('*').eq('user_id',user.id).execute(),
+    supabase.from('study_schedules').select('*').eq('user_id',user.id).execute()
+  ]);
+
+  return{
+    courses:unwrap(coursesResult),
+    materials:unwrap(materialsResult),
+    submaterials:unwrap(submaterialsResult),
+    assignments:unwrap(assignmentsResult),
+    notes:unwrap(notesResult),
+    sessions:unwrap(sessionsResult),
+    goals:unwrap(goalsResult),
+    schedules:unwrap(schedulesResult)
+  };
+}

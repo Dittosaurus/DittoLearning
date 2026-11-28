@@ -1,36 +1,114 @@
+import type { ApiResult, AuthSession, AuthUser, CloudTableName, CloudTableRows } from './database.types';
+
 const url=(import.meta.env.VITE_SUPABASE_URL as string|undefined)?.replace(/\/$/,'');
 const key=import.meta.env.VITE_SUPABASE_ANON_KEY as string|undefined;
 export const supabaseConfigured=Boolean(url&&key);
-const SESSION='ditto.supabase.session';
-type Session={access_token:string;refresh_token:string;user:any|null};
+const SESSION_KEY='ditto.supabase.session';
 
-function readSession(){try{return JSON.parse(localStorage.getItem(SESSION)||'null') as Session|null}catch{return null}}
-function saveSession(value:Session|null){value?localStorage.setItem(SESSION,JSON.stringify(value)):localStorage.removeItem(SESSION)}
-async function api(path:string,init:RequestInit={}){if(!url||!key)throw new Error('Supabase belum dikonfigurasi');const session=readSession();const headers=new Headers(init.headers);headers.set('apikey',key);headers.set('Content-Type','application/json');if(session&&session.access_token)headers.set('Authorization','Bearer '+session.access_token);return fetch(url+path,{...init,headers})}
-
-class TableQuery{
- private tableName:string;
- private filters:Array<[string,string]>=[];
- constructor(table:string){this.tableName=table}
- select(){return this}
- eq(column:string,value:string){this.filters.push([column,value]);return this}
- maybeSingle(){return this.execute().then(result=>({...result,data:result.data&&result.data[0]?result.data[0]:null}))}
- async execute(){let path='/rest/v1/'+this.tableName+'?select=*';for(const pair of this.filters)path+='&'+encodeURIComponent(pair[0])+'=eq.'+encodeURIComponent(pair[1]);const response=await api(path);if(!response.ok)return{data:null,error:new Error(await response.text())};return{data:await response.json(),error:null}}
- async upsert(rows:any,options?:{onConflict?:string;ignoreDuplicates?:boolean}){const query=options&&options.onConflict?'resolution=merge-duplicates&on_conflict='+encodeURIComponent(options.onConflict):'resolution=merge-duplicates';return this.write(rows,'POST',query)}
- async insert(rows:any){return this.write(rows,'POST')}
- async update(rows:any){return this.write(rows,'PATCH')}
- async delete(){const response=await api('/rest/v1/'+this.tableName,{method:'DELETE'});if(!response.ok)return{data:null,error:new Error(await response.text())};return{data:null,error:null}}
- private async write(rows:any,method:string,query=''){const path='/rest/v1/'+this.tableName+(query?'?'+query:'');const response=await api(path,{method,headers:{Prefer:'return=representation'},body:JSON.stringify(rows)});if(!response.ok)return{data:null,error:new Error(await response.text())};const text=await response.text();return{data:text?JSON.parse(text):null,error:null}}
+export class CloudApiError extends Error {
+  readonly status:number;
+  constructor(message:string,status:number){super(message);this.name='CloudApiError';this.status=status}
 }
 
+function isRecord(value:unknown):value is Record<string,unknown>{return typeof value==='object'&&value!==null&&!Array.isArray(value)}
+function readSession():AuthSession|null{
+  try{
+    const parsed:unknown=JSON.parse(localStorage.getItem(SESSION_KEY)||'null');
+    if(!isRecord(parsed)||typeof parsed.access_token!=='string'||typeof parsed.refresh_token!=='string'||!isRecord(parsed.user)||typeof parsed.user.id!=='string')return null;
+    const user:AuthUser={id:parsed.user.id};
+    if(typeof parsed.user.email==='string')user.email=parsed.user.email;
+    return{access_token:parsed.access_token,refresh_token:parsed.refresh_token,user};
+  }catch{return null}
+}
+function saveSession(session:AuthSession|null){if(session)localStorage.setItem(SESSION_KEY,JSON.stringify(session));else localStorage.removeItem(SESSION_KEY)}
+async function readJson(response:Response):Promise<unknown>{try{return await response.json()}catch{return null}}
+function responseError(response:Response,body:unknown){const message=isRecord(body)?body.msg??body.message??body.error_description:undefined;return new CloudApiError(typeof message==='string'?message:response.statusText||'Supabase request gagal',response.status)}
+
+async function request(path:string,init:RequestInit={}):Promise<Response>{
+  if(!url||!key)throw new CloudApiError('Supabase belum dikonfigurasi',0);
+  const session=readSession();const headers=new Headers(init.headers);headers.set('apikey',key);headers.set('Content-Type','application/json');
+  if(session)headers.set('Authorization','Bearer '+session.access_token);
+  try{return await fetch(url+path,{...init,headers})}catch(error){throw new CloudApiError(error instanceof Error?error.message:'Koneksi ke Supabase gagal',0)}
+}
+
+export interface QueryOptions { onConflict?:string; ignoreDuplicates?:boolean }
+type FilterValue=string|number|boolean|null;
+type QueryOperation='select'|'update'|'delete';
+
+class TableQuery<Table extends CloudTableName>{
+  private readonly table:Table;
+  private operation:QueryOperation='select';
+  private columns='*';
+  private readonly filters:Array<[string,FilterValue]>=[];
+  private payload:Partial<CloudTableRows[Table]>|null=null;
+  constructor(table:Table){this.table=table}
+  select(columns='*'){this.operation='select';this.columns=columns;return this}
+  eq(column:keyof CloudTableRows[Table]&string,value:Exclude<FilterValue,null>){this.filters.push([column,value]);return this}
+  is(column:keyof CloudTableRows[Table]&string,value:null|boolean){this.filters.push([column,value]);return this}
+  update(values:Partial<CloudTableRows[Table]>){this.operation='update';this.payload=values;return this}
+  delete(){this.operation='delete';this.payload=null;return this}
+  async maybeSingle():Promise<ApiResult<CloudTableRows[Table]|null>>{
+    const result=await this.execute();
+    if(result.error)return result;
+    return{data:result.data[0]??null,error:null};
+  }
+  async execute():Promise<ApiResult<CloudTableRows[Table][]>>{
+    const params=new URLSearchParams();
+    if(this.operation==='select')params.set('select',this.columns);
+    for(const[column,value]of this.filters){
+      const operator=value===null?'is.null':'eq.'+String(value);
+      params.append(column,operator);
+    }
+    const path='/rest/v1/'+this.table+(params.size?'?'+params.toString():'');
+    const method=this.operation==='select'?'GET':this.operation==='update'?'PATCH':'DELETE';
+    const response=await request(path,{method,headers:this.operation==='select'?undefined:{Prefer:'return=representation'},body:this.operation==='update'?JSON.stringify(this.payload):undefined});
+    const body=await readJson(response);
+    if(!response.ok)return{data:null,error:responseError(response,body)};
+    if(body===null)return{data:[],error:null};
+    if(!Array.isArray(body))return{data:null,error:new CloudApiError('Format respons Supabase tidak valid',response.status)};
+    return{data:body as CloudTableRows[Table][],error:null};
+  }
+  async upsert(rows:Partial<CloudTableRows[Table]>|ReadonlyArray<Partial<CloudTableRows[Table]>>,options:QueryOptions={}):Promise<ApiResult<CloudTableRows[Table][]>>{
+    const params=new URLSearchParams();
+    if(options.onConflict)params.set('on_conflict',options.onConflict);
+    const path='/rest/v1/'+this.table+(params.size?'?'+params.toString():'');
+    const resolution=options.ignoreDuplicates?'resolution=ignore-duplicates':'resolution=merge-duplicates';
+    const response=await request(path,{method:'POST',headers:{Prefer:resolution+',return=representation'},body:JSON.stringify(rows)});
+    const body=await readJson(response);
+    if(!response.ok)return{data:null,error:responseError(response,body)};
+    if(body===null)return{data:[],error:null};
+    if(!Array.isArray(body))return{data:null,error:new CloudApiError('Format respons Supabase tidak valid',response.status)};
+    return{data:body as CloudTableRows[Table][],error:null};
+  }
+  async insert(rows:Partial<CloudTableRows[Table]>|ReadonlyArray<Partial<CloudTableRows[Table]>>):Promise<ApiResult<CloudTableRows[Table][]>>{
+    const response=await request('/rest/v1/'+this.table,{method:'POST',headers:{Prefer:'return=representation'},body:JSON.stringify(rows)});
+    const body=await readJson(response);
+    if(!response.ok)return{data:null,error:responseError(response,body)};
+    if(body===null)return{data:[],error:null};
+    if(!Array.isArray(body))return{data:null,error:new CloudApiError('Format respons Supabase tidak valid',response.status)};
+    return{data:body as CloudTableRows[Table][],error:null};
+  }
+}
+
+interface AuthResponse {data:unknown;error:CloudApiError|null}
 const authApi={
- async getSession(){return{data:{session:readSession()}}},
- async getUser(){const session=readSession();return{data:{user:session?session.user:null}}},
- onAuthStateChange(_callback:(event:string,session:Session|null)=>void){return{data:{subscription:{unsubscribe(){}}}}},
- async signUp(input:{email:string;password:string}){const response=await api('/auth/v1/signup',{method:'POST',body:JSON.stringify(input)});const body=await response.json().catch(()=>({}));if(!response.ok)return{data:null,error:new Error(body.msg||body.message||'Registrasi gagal')};if(body.access_token)saveSession({access_token:body.access_token,refresh_token:body.refresh_token,user:body.user});return{data:body,error:null}},
- async signInWithPassword(input:{email:string;password:string}){const response=await api('/auth/v1/token?grant_type=password',{method:'POST',body:JSON.stringify(input)});const body=await response.json().catch(()=>({}));if(!response.ok)return{data:null,error:new Error(body.msg||body.message||'Login gagal')};saveSession({access_token:body.access_token,refresh_token:body.refresh_token,user:body.user});return{data:body,error:null}},
- async resetPasswordForEmail(email:string,_options?:unknown){const response=await api('/auth/v1/recover',{method:'POST',body:JSON.stringify({email})});return response.ok?{error:null}:{error:new Error(await response.text())}},
- async signOut(){saveSession(null);return{error:null}}
+  async getSession():Promise<{data:{session:AuthSession|null}}>{return{data:{session:readSession()}}},
+  async getUser():Promise<{data:{user:AuthUser|null};error:null}>{const session=readSession();return{data:{user:session?.user??null},error:null}},
+  onAuthStateChange(_callback:(event:string,session:AuthSession|null)=>void){return{data:{subscription:{unsubscribe(){}}}}},
+  async signUp(input:{email:string;password:string}):Promise<AuthResponse>{return authenticate('/auth/v1/signup',input,false)},
+  async signInWithPassword(input:{email:string;password:string}):Promise<AuthResponse>{return authenticate('/auth/v1/token?grant_type=password',input,true)},
+  async resetPasswordForEmail(email:string,options?:{redirectTo?:string}):Promise<{error:CloudApiError|null}>{const response=await request('/auth/v1/recover',{method:'POST',body:JSON.stringify({email,redirect_to:options?.redirectTo})});const body=await readJson(response);return response.ok?{error:null}:{error:responseError(response,body)}},
+  async signOut():Promise<{error:null}>{saveSession(null);return{error:null}}
 };
 
-export const supabase=supabaseConfigured?{auth:authApi,from:(table:string)=>new TableQuery(table)}:null;
+async function authenticate(path:string,input:{email:string;password:string},save:boolean):Promise<AuthResponse>{
+  const response=await request(path,{method:'POST',body:JSON.stringify(input)});const body=await readJson(response);
+  if(!response.ok)return{data:null,error:responseError(response,body)};
+  if(save&&isRecord(body)&&typeof body.access_token==='string'&&typeof body.refresh_token==='string'&&isRecord(body.user)&&typeof body.user.id==='string'){
+    const user:AuthUser={id:body.user.id};if(typeof body.user.email==='string')user.email=body.user.email;
+    saveSession({access_token:body.access_token,refresh_token:body.refresh_token,user});
+  }
+  return{data:body,error:null};
+}
+
+export const supabase=supabaseConfigured?{auth:authApi,from:<Table extends CloudTableName>(table:Table)=>new TableQuery(table)}:null;
